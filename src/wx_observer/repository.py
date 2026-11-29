@@ -22,7 +22,13 @@ from wx_observer.exceptions import (
 from wx_observer.key_store import KeyStore, load_external_keys
 from wx_observer.memory_scanner import extract_keys_from_pids
 from wx_observer.models import AccountInfo, ChatInfo, ChatType, MessageEvent
-from wx_observer.parser import decode_payload, parse_message_row, strip_group_sender_prefix
+from wx_observer.parser import (
+    decode_payload,
+    extract_group_sender_prefix,
+    extract_raw_refermsg_fields,
+    parse_message_row,
+    strip_group_sender_prefix,
+)
 
 _MESSAGE_SHARD_RE = re.compile(r"^(?:message/)?message_(\d+)\.db$", re.I)
 _FTS_DB_RE = re.compile(r"(?:^|/)(?:[^/]*_fts|fts_[^/]*)\.db$", re.I)
@@ -174,6 +180,36 @@ class AccountRepository:
     @property
     def unkeyed_dbs(self) -> list[str]:
         return sorted(rel for rel in self._db_files if rel not in self._keys)
+
+    @property
+    def required_db_count(self) -> int:
+        return sum(
+            1 for rel in self._db_files if is_required_db_role(classify_db_role(rel))
+        )
+
+    @property
+    def keyed_required_db_count(self) -> int:
+        return sum(
+            1
+            for rel in self._db_files
+            if rel in self._keys and is_required_db_role(classify_db_role(rel))
+        )
+
+    @property
+    def unkeyed_required_dbs(self) -> list[str]:
+        return sorted(
+            rel
+            for rel in self._db_files
+            if rel not in self._keys and is_required_db_role(classify_db_role(rel))
+        )
+
+    @property
+    def unkeyed_optional_dbs(self) -> list[str]:
+        return sorted(
+            rel
+            for rel in self._db_files
+            if rel not in self._keys and not is_required_db_role(classify_db_role(rel))
+        )
 
     def close(self) -> None:
         self.pool.cleanup()
@@ -661,6 +697,28 @@ class AccountRepository:
                 self._name2id_cache[rel] = (fp, mapping)
         return mapping
 
+    @staticmethod
+    def _build_known_usernames(
+        contacts: dict[str, dict[str, str]],
+        name_map: dict[int, str],
+        own_wxid: str,
+    ) -> frozenset[str]:
+        known = set(contacts.keys())
+        for uname in name_map.values():
+            if uname:
+                known.add(uname)
+        if own_wxid:
+            known.add(own_wxid)
+        return frozenset(known)
+
+    @staticmethod
+    def _validate_sender_filters(*, include_self: bool, self_only: bool) -> None:
+        if self_only and not include_self:
+            raise WxObserverError(
+                "invalid_sender_filter",
+                "Cannot combine self_only=True with include_self=False.",
+            )
+
     def _row_to_event(
         self,
         row: sqlite3.Row,
@@ -673,6 +731,7 @@ class AccountRepository:
         own_wxid: str,
         own_display: str,
         contacts: dict[str, dict[str, str]],
+        known_usernames: frozenset[str] | set[str] | None = None,
     ) -> MessageEvent:
         keys = set(row.keys())
         local_id = int(row["local_id"])
@@ -682,12 +741,58 @@ class AccountRepository:
         ts = int(row["create_time"] or 0)
 
         real_sender_id = row["real_sender_id"] if "real_sender_id" in keys else None
-        sender_wxid = ""
+        raw_sid_int: int | None = None
+        name2id_wxid = ""
         if real_sender_id is not None:
             try:
-                sender_wxid = name_map.get(int(real_sender_id), "")
+                raw_sid_int = int(real_sender_id)
+                name2id_wxid = name_map.get(raw_sid_int, "")
             except (TypeError, ValueError):
-                sender_wxid = ""
+                raw_sid_int = None
+                name2id_wxid = ""
+
+        if known_usernames is None and chat_type == "group":
+            known_usernames = self._build_known_usernames(contacts, name_map, own_wxid)
+
+        msg_content = row["message_content"] if "message_content" in keys else None
+        comp_content = row["compress_content"] if "compress_content" in keys else None
+        parsed = parse_message_row(
+            local_type=raw_type,
+            message_content=msg_content,
+            compress_content=comp_content,
+            sender_id=name2id_wxid or None,
+            is_group=(chat_type == "group"),
+            known_usernames=known_usernames,
+        )
+
+        metadata = dict(parsed.metadata)
+        prefix_wxid = parsed.content_prefix_sender or ""
+        if chat_type == "group" and prefix_wxid:
+            if name2id_wxid and name2id_wxid == prefix_wxid:
+                sender_wxid = name2id_wxid
+                sender_source = "name2id+prefix"
+                sender_mismatch = False
+            elif not name2id_wxid:
+                sender_wxid = prefix_wxid
+                sender_source = "content_prefix"
+                sender_mismatch = False
+            else:
+                sender_wxid = prefix_wxid
+                sender_source = "content_prefix"
+                sender_mismatch = True
+                metadata["attribution"] = {
+                    "name2id_sender_id": name2id_wxid,
+                    "content_prefix_sender_id": prefix_wxid,
+                    "raw_real_sender_id": raw_sid_int,
+                }
+        elif name2id_wxid:
+            sender_wxid = name2id_wxid
+            sender_source = "name2id"
+            sender_mismatch = False
+        else:
+            sender_wxid = ""
+            sender_source = "unknown"
+            sender_mismatch = False
 
         is_self = bool(sender_wxid and own_wxid and sender_wxid == own_wxid)
         if is_self:
@@ -697,15 +802,19 @@ class AccountRepository:
         else:
             sender_name = ""
 
-        msg_content = row["message_content"] if "message_content" in keys else None
-        comp_content = row["compress_content"] if "compress_content" in keys else None
-        parsed = parse_message_row(
-            local_type=raw_type,
-            message_content=msg_content,
-            compress_content=comp_content,
-            sender_id=sender_wxid or None,
-            is_group=(chat_type == "group"),
-        )
+        if parsed.quote is not None and parsed.quote.sender_id:
+            q_sid = parsed.quote.sender_id
+            q_is_self = bool(own_wxid and q_sid == own_wxid)
+            parsed.quote.is_self = q_is_self
+            canonical_q_name = (
+                own_display
+                if q_is_self
+                else ((contacts.get(q_sid) or {}).get("display_name") or "")
+            )
+            if canonical_q_name:
+                if parsed.quote.sender_name and parsed.quote.sender_name != canonical_q_name:
+                    parsed.quote.raw_sender_name = parsed.quote.sender_name
+                parsed.quote.sender_name = canonical_q_name
 
         event_id = f"{self.account.account_id}:{chat_id}:{shard}:{local_id}:{sort_seq}"
         return MessageEvent(
@@ -727,7 +836,9 @@ class AccountRepository:
             is_self=is_self,
             text=parsed.text,
             quote=parsed.quote,
-            metadata=parsed.metadata,
+            metadata=metadata,
+            sender_source=sender_source,
+            sender_mismatch=sender_mismatch,
         )
 
     @staticmethod
@@ -736,9 +847,18 @@ class AccountRepository:
         *,
         msg_types: list[str] | None,
         sender: str | None,
+        sender_id: str | None = None,
         keyword: str | None,
         include_self: bool,
+        self_only: bool = False,
     ) -> bool:
+        if self_only and not include_self:
+            raise WxObserverError(
+                "invalid_sender_filter",
+                "Cannot combine self_only=True with include_self=False.",
+            )
+        if self_only and not event.is_self:
+            return False
         if not include_self and event.is_self:
             return False
         if msg_types:
@@ -748,9 +868,13 @@ class AccountRepository:
                 quote_alias = "quote" in allowed and event.quote is not None
                 if not (type_match or quote_alias):
                     return False
+        if sender_id:
+            if event.sender_id != sender_id.strip():
+                return False
         if sender:
-            s_q = sender.strip().casefold()
-            if s_q not in event.sender_id.casefold() and s_q not in event.sender_name.casefold():
+            s_raw = sender.strip()
+            s_cf = s_raw.casefold()
+            if event.sender_id != s_raw and event.sender_name.casefold() != s_cf:
                 return False
         if keyword:
             k_q = keyword.strip().casefold()
@@ -885,14 +1009,19 @@ class AccountRepository:
         own_wxid: str,
         own_display: str,
         contacts: dict[str, dict[str, str]],
+        known_usernames: frozenset[str] | None = None,
         msg_types: list[str] | None = None,
         sender: str | None = None,
+        sender_id: str | None = None,
         keyword: str | None = None,
         include_self: bool = True,
+        self_only: bool = False,
     ) -> list[MessageEvent]:
         cols = self._table_columns(conn, rel, table)
         wanted_cols = [c for c in self._MSG_COLS if c in cols]
         sql = f'SELECT {", ".join(wanted_cols)} FROM "{table}" {where_sql} {order_sql}{limit_sql}'
+        if known_usernames is None and chat_type == "group":
+            known_usernames = self._build_known_usernames(contacts, name_map, own_wxid)
         out: list[MessageEvent] = []
         for r in conn.execute(sql, tuple(params)):
             ev = self._row_to_event(
@@ -905,13 +1034,16 @@ class AccountRepository:
                 own_wxid=own_wxid,
                 own_display=own_display,
                 contacts=contacts,
+                known_usernames=known_usernames,
             )
             if self._matches_event_filters(
                 ev,
                 msg_types=msg_types,
                 sender=sender,
+                sender_id=sender_id,
                 keyword=keyword,
                 include_self=include_self,
+                self_only=self_only,
             ):
                 out.append(ev)
         return out
@@ -928,10 +1060,13 @@ class AccountRepository:
         until_ts: int | None = None,
         msg_types: list[str] | None = None,
         sender: str | None = None,
+        sender_id: str | None = None,
         keyword: str | None = None,
         include_self: bool = True,
+        self_only: bool = False,
     ) -> dict[str, Any]:
         """Fetch historical messages for a single chat in chronological ascending order."""
+        self._validate_sender_filters(include_self=include_self, self_only=self_only)
         limit = max(1, min(int(limit), 1000))
         ctype: ChatType = "group" if chat_id.endswith("@chatroom") else "private"
         resolved_name = chat_name or self.get_display_name(chat_id)
@@ -947,7 +1082,9 @@ class AccountRepository:
             msg_types=msg_types,
             keyword=keyword,
         )
-        has_post_filter = bool(msg_types or sender or keyword or not include_self)
+        has_post_filter = bool(
+            msg_types or sender or sender_id or keyword or not include_self or self_only
+        )
         ascending_fetch = after_seq is not None and before_seq is None
 
         events: list[MessageEvent] = []
@@ -980,6 +1117,11 @@ class AccountRepository:
                 for conn, rel, table in shards:
                     shard_name = os.path.basename(rel)
                     name_map = self._load_shard_name2id(conn, rel)
+                    known_usernames = (
+                        self._build_known_usernames(contacts, name_map, own_wxid)
+                        if ctype == "group"
+                        else None
+                    )
                     raw_collected.extend(
                         self._query_chat_table_events(
                             conn,
@@ -997,10 +1139,13 @@ class AccountRepository:
                             own_wxid=own_wxid,
                             own_display=own_display,
                             contacts=contacts,
+                            known_usernames=known_usernames,
                             msg_types=msg_types,
                             sender=sender,
+                            sender_id=sender_id,
                             keyword=keyword,
                             include_self=include_self,
+                            self_only=self_only,
                         )
                     )
 
@@ -1045,10 +1190,14 @@ class AccountRepository:
         since_ts: int | None = None,
         until_ts: int | None = None,
         msg_types: list[str] | None = None,
+        sender: str | None = None,
+        sender_id: str | None = None,
         keyword: str | None = None,
         include_self: bool = True,
+        self_only: bool = False,
     ) -> dict[str, list[MessageEvent]]:
         """Fetch latest messages across multiple chats by opening each matching shard at most once."""
+        self._validate_sender_filters(include_self=include_self, self_only=self_only)
         if not chats:
             return {}
         limit_per_chat = max(1, min(int(limit_per_chat), 1000))
@@ -1072,7 +1221,9 @@ class AccountRepository:
             msg_types=msg_types,
             keyword=keyword,
         )
-        has_post_filter = bool(msg_types or keyword or not include_self)
+        has_post_filter = bool(
+            msg_types or sender or sender_id or keyword or not include_self or self_only
+        )
         per_shard_cap = None if has_post_filter else (limit_per_chat + 1)
         limit_sql = f" LIMIT {per_shard_cap}" if per_shard_cap is not None else ""
         order_sql = "ORDER BY sort_seq DESC, local_id ASC"
@@ -1091,6 +1242,7 @@ class AccountRepository:
                     conn = self.pool.open_readonly(rel, force_rebuild=force_rebuild)
                     try:
                         name_map = self._load_shard_name2id(conn, rel)
+                        known_usernames = self._build_known_usernames(contacts, name_map, own_wxid)
                         shard_name = os.path.basename(rel)
                         for tbl in matching_tables:
                             chat = table_to_chat[tbl]
@@ -1111,9 +1263,13 @@ class AccountRepository:
                                     own_wxid=own_wxid,
                                     own_display=own_display,
                                     contacts=contacts,
+                                    known_usernames=known_usernames,
                                     msg_types=msg_types,
+                                    sender=sender,
+                                    sender_id=sender_id,
                                     keyword=keyword,
                                     include_self=include_self,
+                                    self_only=self_only,
                                 )
                             )
                     finally:
@@ -1145,9 +1301,14 @@ class AccountRepository:
         since_ts: int | None = None,
         until_ts: int | None = None,
         min_activity_ts: int | None = None,
+        sender: str | None = None,
+        sender_id: str | None = None,
+        include_self: bool = True,
+        self_only: bool = False,
         limit: int = 50,
     ) -> dict[str, Any]:
         """Search messages across target or filtered chats and return matches plus scan telemetry."""
+        self._validate_sender_filters(include_self=include_self, self_only=self_only)
         limit = max(1, min(int(limit), 500))
         excluded_ids = {
             self.resolve_chat(ref).chat_id
@@ -1194,8 +1355,11 @@ class AccountRepository:
                     limit=limit,
                     since_ts=since_ts,
                     until_ts=until_ts,
+                    sender=sender,
+                    sender_id=sender_id,
                     keyword=keyword,
-                    include_self=True,
+                    include_self=include_self,
+                    self_only=self_only,
                 )
                 return {
                     "messages": res["messages"],
@@ -1242,8 +1406,11 @@ class AccountRepository:
                 limit_per_chat=min(1000, limit + 1),
                 since_ts=since_ts,
                 until_ts=until_ts,
+                sender=sender,
+                sender_id=sender_id,
                 keyword=keyword,
-                include_self=True,
+                include_self=include_self,
+                self_only=self_only,
             )
             for chat in chunk:
                 hits.extend(batch_by_chat.get(chat.chat_id, ()))
@@ -1274,6 +1441,10 @@ class AccountRepository:
         since_ts: int | None = None,
         until_ts: int | None = None,
         min_activity_ts: int | None = None,
+        sender: str | None = None,
+        sender_id: str | None = None,
+        include_self: bool = True,
+        self_only: bool = False,
         limit: int = 50,
     ) -> list[MessageEvent]:
         """Search messages across one chat or all chats matching chat_type."""
@@ -1286,6 +1457,10 @@ class AccountRepository:
             since_ts=since_ts,
             until_ts=until_ts,
             min_activity_ts=min_activity_ts,
+            sender=sender,
+            sender_id=sender_id,
+            include_self=include_self,
+            self_only=self_only,
             limit=limit,
         )["messages"]
 
@@ -1322,6 +1497,11 @@ class AccountRepository:
                     for conn, rel, table in shards:
                         shard_name = os.path.basename(rel)
                         name_map = self._load_shard_name2id(conn, rel)
+                        known_usernames = (
+                            self._build_known_usernames(contacts, name_map, own_wxid)
+                            if ctype == "group"
+                            else None
+                        )
                         cols = self._table_columns(conn, rel, table)
                         wanted_cols = [
                             c
@@ -1356,6 +1536,7 @@ class AccountRepository:
                                     own_wxid=own_wxid,
                                     own_display=own_display,
                                     contacts=contacts,
+                                    known_usernames=known_usernames,
                                 )
                             )
                     break
@@ -1488,6 +1669,11 @@ class AccountRepository:
                         f"{where_sql} ORDER BY sort_seq DESC, local_id ASC"
                     )
                     name_map = self._load_shard_name2id(conn, rel)
+                    known_usernames = (
+                        self._build_known_usernames(contacts, name_map, own_wxid)
+                        if ctype == "group"
+                        else None
+                    )
                     for row in conn.execute(sql, tuple(params)):
                         ev = self._row_to_event(
                             row,
@@ -1499,6 +1685,7 @@ class AccountRepository:
                             own_wxid=own_wxid,
                             own_display=own_display,
                             contacts=contacts,
+                            known_usernames=known_usernames,
                         )
                         if ev.msg_type != "chat_history":
                             continue
@@ -1537,6 +1724,315 @@ class AccountRepository:
             f"No chat_history message matched in chat '{chat_id}'.",
             {"chat_id": chat_id, "seq": seq, "message_id": message_id},
         )
+
+    def explain_message(
+        self,
+        chat_id: str | None = None,
+        *,
+        chat_name: str | None = None,
+        seq: int | None = None,
+        message_id: str | int | None = None,
+    ) -> dict[str, Any]:
+        """Return sender attribution provenance for a single message row."""
+        msg_id_str = str(message_id).strip() if message_id is not None else ""
+        if seq is None and not msg_id_str:
+            raise WxObserverError(
+                "invalid_message_selector",
+                "Provide either seq (sort_seq) or message_id.",
+            )
+
+        shard_filter: str | None = None
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        if msg_id_str:
+            parts = msg_id_str.split(":")
+            if (
+                len(parts) == 5
+                and parts[3].isdigit()
+                and parts[4].lstrip("-").isdigit()
+            ):
+                if not chat_id:
+                    chat_id = parts[1]
+                shard_filter = parts[2]
+                clauses.append("local_id = ? AND sort_seq = ?")
+                params.extend([int(parts[3]), int(parts[4])])
+            elif seq is not None:
+                clauses.append("sort_seq = ?")
+                params.append(int(seq))
+            elif msg_id_str.lstrip("-").isdigit():
+                num = int(msg_id_str)
+                clauses.append("(sort_seq = ? OR server_id = ? OR local_id = ?)")
+                params.extend([num, num, num])
+            else:
+                raise WxObserverError(
+                    "message_not_found",
+                    f"No message matched selector '{msg_id_str}'.",
+                    {"chat_id": chat_id, "message_id": msg_id_str},
+                )
+        else:
+            clauses.append("sort_seq = ?")
+            params.append(int(seq))  # type: ignore[arg-type]
+
+        if not chat_id:
+            raise WxObserverError(
+                "invalid_message_selector",
+                "Provide chat when using numeric seq or message_id, or pass a full event_id as message_id.",
+            )
+
+        ctype: ChatType = "group" if chat_id.endswith("@chatroom") else "private"
+        resolved_name = chat_name or self.get_display_name(chat_id)
+        contacts = self._load_contacts()
+        own_wxid = self.get_own_wxid()
+        own_display = self.get_own_display_name()
+        where_sql = "WHERE " + " AND ".join(clauses)
+
+        for attempt in (0, 1):
+            shards = self._open_msg_shards_for_chat(chat_id)
+            if not shards:
+                break
+            try:
+                for conn, rel, table in shards:
+                    shard_name = os.path.basename(rel)
+                    if shard_filter and shard_name != shard_filter:
+                        continue
+                    cols = self._table_columns(conn, rel, table)
+                    wanted_cols = [c for c in self._MSG_COLS if c in cols]
+                    sql = (
+                        f'SELECT {", ".join(wanted_cols)} FROM "{table}" '
+                        f"{where_sql} ORDER BY sort_seq DESC, local_id ASC LIMIT 1"
+                    )
+                    name_map = self._load_shard_name2id(conn, rel)
+                    known_usernames = (
+                        self._build_known_usernames(contacts, name_map, own_wxid)
+                        if ctype == "group"
+                        else None
+                    )
+                    row = conn.execute(sql, tuple(params)).fetchone()
+                    if row is None:
+                        continue
+
+                    ev = self._row_to_event(
+                        row,
+                        shard=shard_name,
+                        chat_id=chat_id,
+                        chat_type=ctype,
+                        chat_name=resolved_name,
+                        name_map=name_map,
+                        own_wxid=own_wxid,
+                        own_display=own_display,
+                        contacts=contacts,
+                        known_usernames=known_usernames,
+                    )
+                    keys = set(row.keys())
+                    raw_sid_val = row["real_sender_id"] if "real_sender_id" in keys else None
+                    try:
+                        raw_real_sender_id = int(raw_sid_val) if raw_sid_val is not None else None
+                    except (TypeError, ValueError):
+                        raw_real_sender_id = None
+                    name2id_user_name = (
+                        name_map.get(raw_real_sender_id)
+                        if raw_real_sender_id is not None
+                        else None
+                    ) or None
+
+                    msg_content = row["message_content"] if "message_content" in keys else None
+                    comp_content = row["compress_content"] if "compress_content" in keys else None
+                    primary = decode_payload(msg_content)
+                    secondary = decode_payload(comp_content) if comp_content else ""
+                    body_for_prefix = primary or secondary
+                    prefix_sender_id: str | None = None
+                    stripped_xml = body_for_prefix
+                    if ctype == "group" and body_for_prefix:
+                        prefix_sender_id, stripped_xml = extract_group_sender_prefix(
+                            body_for_prefix,
+                            name2id_user_name,
+                            known_usernames=known_usernames,
+                        )
+                    if (ev.raw_type & 0xFFFFFFFF) == 49 and not stripped_xml.lstrip().startswith("<") and secondary:
+                        alt_prefix, alt_stripped = (
+                            extract_group_sender_prefix(
+                                secondary,
+                                name2id_user_name,
+                                known_usernames=known_usernames,
+                            )
+                            if ctype == "group"
+                            else (None, secondary)
+                        )
+                        if alt_stripped.lstrip().startswith("<"):
+                            stripped_xml = alt_stripped
+                            prefix_sender_id = prefix_sender_id or alt_prefix
+
+                    prefix_matches_name2id: bool | None = (
+                        (prefix_sender_id == name2id_user_name)
+                        if (prefix_sender_id and name2id_user_name)
+                        else None
+                    )
+                    if ev.sender_mismatch or ev.sender_source == "unknown":
+                        confidence = "low"
+                    elif ev.sender_source == "name2id+prefix":
+                        confidence = "high"
+                    else:
+                        confidence = "medium"
+
+                    contact_entry = contacts.get(ev.sender_id) if ev.sender_id else None
+                    raw_refer = (
+                        extract_raw_refermsg_fields(stripped_xml)
+                        if (ev.raw_type & 0xFFFFFFFF) == 49
+                        else None
+                    )
+                    quote_attr: dict[str, Any] | None = None
+                    if ev.quote is not None or raw_refer is not None:
+                        quote_attr = {
+                            "raw_refermsg": raw_refer,
+                            "resolved": ev.quote.to_dict() if ev.quote is not None else None,
+                        }
+
+                    return {
+                        "event_id": ev.event_id,
+                        "account_id": ev.account_id,
+                        "chat_id": ev.chat_id,
+                        "chat_name": ev.chat_name,
+                        "chat_type": ev.chat_type,
+                        "shard": ev.shard,
+                        "local_id": ev.local_id,
+                        "server_id": ev.server_id,
+                        "sort_seq": ev.sort_seq,
+                        "timestamp": ev.timestamp,
+                        "iso_time": ev.iso_time,
+                        "msg_type": ev.msg_type,
+                        "raw_type": ev.raw_type,
+                        "text_preview": ev.text[:200],
+                        "untrusted": True,
+                        "attribution": {
+                            "raw_real_sender_id": raw_real_sender_id,
+                            "name2id_user_name": name2id_user_name,
+                            "content_prefix_sender_id": prefix_sender_id,
+                            "prefix_matches_name2id": prefix_matches_name2id,
+                            "resolved_sender_id": ev.sender_id,
+                            "resolved_sender_name": ev.sender_name,
+                            "sender_source": ev.sender_source,
+                            "sender_mismatch": ev.sender_mismatch,
+                            "confidence": confidence,
+                            "own_wxid": own_wxid,
+                            "is_self": ev.is_self,
+                            "contact": dict(contact_entry) if contact_entry else None,
+                        },
+                        "quote_attribution": quote_attr,
+                    }
+                break
+            except sqlite3.DatabaseError as exc:
+                if attempt == 0 and _is_malformed_error(exc):
+                    self._invalidate_all()
+                    continue
+                raise
+            finally:
+                for conn, _, _ in shards:
+                    conn.close()
+
+        raise WxObserverError(
+            "message_not_found",
+            f"No message matched in chat '{chat_id}'.",
+            {"chat_id": chat_id, "seq": seq, "message_id": message_id},
+        )
+
+    def sample_attribution_check(self, *, sample_per_shard: int = 50) -> dict[str, Any]:
+        """Sample recent group messages per shard to cross-check Name2Id vs content prefix."""
+        sample_limit = max(1, int(sample_per_shard))
+        contacts = self._load_contacts()
+        own_wxid = self.get_own_wxid()
+        group_ids: set[str] = {
+            c.chat_id
+            for c in self.list_chats(chat_type="group", limit=100_000, include_hidden=True)
+        }
+        for uname in contacts:
+            if uname.endswith("@chatroom"):
+                group_ids.add(uname)
+        group_tables = {"Msg_" + _md5_hex(cid) for cid in group_ids}
+
+        shards_checked = 0
+        checked_messages = 0
+        prefixed_messages = 0
+        mismatches = 0
+
+        if not group_tables:
+            return {
+                "shards_checked": 0,
+                "checked_messages": 0,
+                "prefixed_messages": 0,
+                "mismatches": 0,
+            }
+
+        for rel in self._message_shard_rels():
+            if not self.pool.has_key(rel):
+                continue
+            try:
+                shard_tables = self._get_shard_tables(rel)
+            except Exception:
+                continue
+            matching = sorted(tbl for tbl in group_tables if tbl in shard_tables)
+            if not matching:
+                continue
+
+            try:
+                conn = self.pool.open_readonly(rel)
+            except Exception:
+                continue
+            shards_checked += 1
+            try:
+                name_map = self._load_shard_name2id(conn, rel)
+                known_usernames = self._build_known_usernames(contacts, name_map, own_wxid)
+                shard_seen = 0
+                for tbl in matching:
+                    if shard_seen >= sample_limit:
+                        break
+                    cols = self._table_columns(conn, rel, tbl)
+                    sel_cols = [
+                        c
+                        for c in ("real_sender_id", "message_content", "compress_content", "sort_seq")
+                        if c in cols
+                    ]
+                    if "message_content" not in sel_cols or "real_sender_id" not in sel_cols:
+                        continue
+                    order_col = "sort_seq" if "sort_seq" in cols else "rowid"
+                    remaining = sample_limit - shard_seen
+                    rows = conn.execute(
+                        f'SELECT {", ".join(sel_cols)} FROM "{tbl}" ORDER BY {order_col} DESC LIMIT ?',
+                        (remaining,),
+                    ).fetchall()
+                    for row in rows:
+                        shard_seen += 1
+                        checked_messages += 1
+                        raw_sid = row["real_sender_id"]
+                        try:
+                            name2id_wxid = name_map.get(int(raw_sid), "") if raw_sid is not None else ""
+                        except (TypeError, ValueError):
+                            name2id_wxid = ""
+                        body = decode_payload(row["message_content"])
+                        if not body and "compress_content" in sel_cols and row["compress_content"]:
+                            body = decode_payload(row["compress_content"])
+                        if not body:
+                            continue
+                        prefix_wxid, _rest = extract_group_sender_prefix(
+                            body,
+                            name2id_wxid or None,
+                            known_usernames=known_usernames,
+                        )
+                        if prefix_wxid:
+                            prefixed_messages += 1
+                            if name2id_wxid and prefix_wxid != name2id_wxid:
+                                mismatches += 1
+            except sqlite3.Error:
+                pass
+            finally:
+                conn.close()
+
+        return {
+            "shards_checked": shards_checked,
+            "checked_messages": checked_messages,
+            "prefixed_messages": prefixed_messages,
+            "mismatches": mismatches,
+        }
 
     def verify_health(self, *, strict: bool = False) -> dict[str, Any]:
         """Verify decryption, WAL merge, PRAGMA quick_check, and latest message timestamp."""
@@ -1630,11 +2126,18 @@ class AccountRepository:
         else:
             exit_code = 0
 
+        attribution_check = self.sample_attribution_check()
+
         warnings = list(dict.fromkeys([*self.warnings, *prefetch_warnings]))
         if failed_optional:
             warnings.append(
                 f"Optional/aux databases failed decryption or quick_check ({len(failed_optional)}): "
                 + ", ".join(failed_optional[:5])
+            )
+        if attribution_check["mismatches"] > 0:
+            warnings.append(
+                f"Detected {attribution_check['mismatches']} Name2Id vs content-prefix sender mismatch(es) "
+                "in sampled group messages; content_prefix attribution applied."
             )
 
         return {
@@ -1653,6 +2156,7 @@ class AccountRepository:
             "wal_frames_merged": wal_frames_merged,
             "chats_count": chats_count,
             "latest_timestamp": latest_ts,
+            "attribution_check": attribution_check,
             "warnings": warnings,
         }
 

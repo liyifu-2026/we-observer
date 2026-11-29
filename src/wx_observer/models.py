@@ -64,6 +64,8 @@ class QuoteInfo:
     sender_id: str | None = None
     sender_name: str | None = None
     server_id: str | None = None
+    is_self: bool | None = None
+    raw_sender_name: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {k: v for k, v in asdict(self).items() if v is not None}
@@ -90,6 +92,8 @@ class MessageEvent:
     text: str
     quote: QuoteInfo | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    sender_source: str = "name2id"
+    sender_mismatch: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         data = {
@@ -109,6 +113,8 @@ class MessageEvent:
             "sender_id": self.sender_id,
             "sender_name": self.sender_name,
             "is_self": self.is_self,
+            "sender_source": self.sender_source,
+            "sender_mismatch": self.sender_mismatch,
             "text": self.text,
         }
         if self.quote is not None:
@@ -148,6 +154,11 @@ class ObserverStatus:
     warnings: list[str] = field(default_factory=list)
     watch_initialized: bool = False
     ready: bool = False
+    required_dbs: int = 0
+    keyed_required_dbs: int = 0
+    unkeyed_required_dbs: list[str] = field(default_factory=list)
+    unkeyed_optional_dbs: list[str] = field(default_factory=list)
+    search_uses_fts: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)

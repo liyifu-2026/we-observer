@@ -63,6 +63,9 @@ class RealtimeMonitor:
         wf, init_at = self.state_store.get_watch_config(self.account_id, cursor_id)
         watermarks = self.state_store.get_watermarks(self.account_id, cursor_id)
         init_done = init_at is not None
+        req_total = self.repo.required_db_count
+        req_keyed = self.repo.keyed_required_db_count
+        ready = (req_keyed > 0) if req_total > 0 else (self.repo.keyed_db_count > 0)
         return ObserverStatus(
             account_id=self.account_id,
             wxid=self.repo.get_own_wxid(),
@@ -79,7 +82,12 @@ class RealtimeMonitor:
             unkeyed_dbs=self.repo.unkeyed_dbs,
             warnings=self.repo.warnings,
             watch_initialized=init_done,
-            ready=self.repo.keyed_db_count > 0,
+            ready=ready,
+            required_dbs=req_total,
+            keyed_required_dbs=req_keyed,
+            unkeyed_required_dbs=self.repo.unkeyed_required_dbs,
+            unkeyed_optional_dbs=self.repo.unkeyed_optional_dbs,
+            search_uses_fts=False,
         )
 
     @staticmethod

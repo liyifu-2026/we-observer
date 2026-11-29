@@ -303,6 +303,12 @@ def _print_verify_summary(res: dict[str, Any]) -> None:
         f"({res['verified_dbs']}/{res['total_dbs']} total, WAL merged {res['wal_frames_merged']} frames, quick_check {qc})"
     )
     print(f"Latest message: {res.get('latest_iso') or '-'} (chats={res.get('chats_count', 0)})")
+    attr = res.get("attribution_check")
+    if isinstance(attr, dict) and attr.get("checked_messages", 0) > 0:
+        print(
+            f"Attribution check: {attr.get('checked_messages', 0)} sampled across {attr.get('shards_checked', 0)} shard(s), "
+            f"{attr.get('prefixed_messages', 0)} prefixed, {attr.get('mismatches', 0)} mismatch(es)"
+        )
     failed_opt = res.get("failed_optional") or []
     if failed_opt:
         print(f"Optional skipped/failed ({len(failed_opt)}): {', '.join(failed_opt[:5])}")
@@ -386,9 +392,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hist.add_argument("--since", default=None, help="Start time (relative e.g. '24h'/'7d', epoch seconds, or ISO-8601)")
     p_hist.add_argument("--until", default=None, help="End time (relative, epoch seconds, or ISO-8601)")
     p_hist.add_argument("--type", action="append", dest="msg_types", help="Filter message types (comma-separated)")
-    p_hist.add_argument("--sender", default=None, help="Filter by sender wxid or display name")
+    p_hist.add_argument("--sender", default=None, help="Filter by exact sender wxid or display name")
+    p_hist.add_argument("--sender-id", dest="sender_id", default=None, help="Filter by exact sender wxid")
     p_hist.add_argument("--keyword", default=None, help="Filter messages containing keyword")
     p_hist.add_argument("--exclude-self", action="store_true", help="Exclude messages sent by this account")
+    p_hist.add_argument("--self-only", action="store_true", help="Only include messages sent by this account")
     p_hist.add_argument("--compact", action="store_true", help="Emit compact token-efficient message schema")
     p_hist.add_argument("--max-chars", type=int, default=None, dest="max_chars", help="Truncate message text to N chars")
     p_hist.add_argument("--truncate", choices=["head", "tail", "head_tail", "none"], default="head_tail", help="Truncation strategy")
@@ -407,6 +415,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--since", default=None)
     p_search.add_argument("--until", default=None)
     p_search.add_argument("--min-activity", default=None, dest="min_activity", help="Only scan chats active within N days or window")
+    p_search.add_argument("--sender", default=None, help="Filter by exact sender wxid or display name")
+    p_search.add_argument("--sender-id", dest="sender_id", default=None, help="Filter by exact sender wxid")
+    p_search.add_argument("--exclude-self", action="store_true", help="Exclude messages sent by this account")
+    p_search.add_argument("--self-only", action="store_true", help="Only include messages sent by this account")
     p_search.add_argument("--limit", type=int, default=50)
     p_search.add_argument("--compact", action="store_true", help="Emit compact keyword snippets")
     p_search.add_argument("--max-chars", type=int, default=None, dest="max_chars", help="Truncate/snippet window width")
@@ -488,6 +500,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_doctor.add_argument("--pid", type=int, default=None)
     p_doctor.add_argument("--bundle", default=None, help="Write redacted diagnostic zip bundle to path")
 
+    p_explain = sub.add_parser("explain", parents=[common_sub], help="Inspect sender attribution provenance for a message")
+    p_explain.add_argument("--chat", default=None, help="Conversation wxid, @chatroom id, remark, nickname, or group name")
+    p_explain.add_argument("--seq", type=int, default=None, help="Message sort_seq")
+    p_explain.add_argument("--message-id", dest="message_id", default=None, help="Full event_id or numeric message id")
+    p_explain.add_argument("--account", default=None)
+    p_explain.add_argument("--pid", type=int, default=None)
+
     return parser
 
 
@@ -560,8 +579,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 until=args.until,
                 msg_types=_split_csv_arg(args.msg_types) or None,
                 sender=args.sender,
+                sender_id=args.sender_id,
                 keyword=args.keyword,
                 include_self=not args.exclude_self,
+                self_only=bool(args.self_only),
                 detail="compact" if args.compact else "full",
                 max_text_chars=args.max_chars,
                 truncate=args.truncate,
@@ -612,6 +633,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 since=args.since,
                 until=args.until,
                 min_activity=args.min_activity,
+                sender=args.sender,
+                sender_id=args.sender_id,
+                include_self=not args.exclude_self,
+                self_only=bool(args.self_only),
                 limit=args.limit,
                 detail="compact" if args.compact else "full",
                 max_text_chars=args.max_chars,
@@ -688,6 +713,36 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 _print_doctor_summary(res)
             return 0 if res.get("ok") else 2
+
+        if cmd == "explain":
+            res = service.explain_message(
+                args.chat,
+                seq=args.seq,
+                message_id=args.message_id,
+                account=args.account,
+                pid=args.pid,
+            )
+            if args.as_json:
+                print(format_json(res))
+            else:
+                attr = res.get("attribution") or {}
+                print(
+                    f"Event: {res.get('event_id')} | chat={res.get('chat_name')} ({res.get('chat_id')}) "
+                    f"| shard={res.get('shard')} local_id={res.get('local_id')} seq={res.get('sort_seq')}"
+                )
+                print(
+                    f"Attribution: sender_id={attr.get('resolved_sender_id') or '-'} "
+                    f"name={attr.get('resolved_sender_name') or '-'} is_self={attr.get('is_self')} "
+                    f"source={attr.get('sender_source')} mismatch={attr.get('sender_mismatch')} "
+                    f"confidence={attr.get('confidence')}"
+                )
+                print(
+                    f"Raw: real_sender_id={attr.get('raw_real_sender_id')} "
+                    f"name2id={attr.get('name2id_user_name') or '-'} "
+                    f"prefix={attr.get('content_prefix_sender_id') or '-'} "
+                    f"prefix_matches_name2id={attr.get('prefix_matches_name2id')}"
+                )
+            return 0
 
         if cmd == "watch":
             mode: WatchMode = args.mode

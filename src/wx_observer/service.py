@@ -521,8 +521,10 @@ class ObserverService:
         until: int | float | str | None = None,
         msg_types: list[str] | None = None,
         sender: str | None = None,
+        sender_id: str | None = None,
         keyword: str | None = None,
         include_self: bool = True,
+        self_only: bool = False,
         detail: str = "full",
         max_text_chars: int | None = None,
         truncate: str = "head_tail",
@@ -545,8 +547,10 @@ class ObserverService:
             until_ts=until_ts,
             msg_types=msg_types,
             sender=sender,
+            sender_id=sender_id,
             keyword=keyword,
             include_self=include_self,
+            self_only=self_only,
         )
         ch_events = [
             ev
@@ -686,6 +690,8 @@ class ObserverService:
             "timestamp": ev.timestamp,
             "ts_iso": format_local_iso(ev.timestamp, ev.iso_time),
             "sender": ev.sender_name or ev.sender_id or ("我" if ev.is_self else ""),
+            "sender_id": ev.sender_id,
+            "is_self": ev.is_self,
             "title": parsed["title"] or ev.metadata.get("title") or "",
             "total_items": total_items,
             "item_count": len(items_out),
@@ -704,6 +710,36 @@ class ObserverService:
         payload["est_tokens"] = estimate_tokens(payload)
         return payload
 
+    def explain_message(
+        self,
+        chat: str | None = None,
+        *,
+        seq: int | None = None,
+        message_id: str | int | None = None,
+        account: str | None = None,
+        pid: int | None = None,
+    ) -> dict[str, Any]:
+        """Return sender attribution provenance for a single message."""
+        repo, _mon, _chosen = self._open_or_reuse(account=account, pid=pid, make_default=False)
+        chat_id: str | None = None
+        chat_name: str | None = None
+        if chat and chat.strip():
+            chat_info = repo.resolve_chat(chat)
+            chat_id = chat_info.chat_id
+            chat_name = chat_info.display_name
+        explained = repo.explain_message(
+            chat_id,
+            chat_name=chat_name,
+            seq=seq,
+            message_id=message_id,
+        )
+        explained["ts_iso"] = format_local_iso(
+            int(explained.get("timestamp") or 0),
+            str(explained.get("iso_time") or ""),
+        )
+        explained["text_preview"] = defuse_markdown_links(str(explained.get("text_preview") or ""))
+        return {"ok": True, **explained}
+
     def search_messages(
         self,
         keyword: str,
@@ -715,6 +751,10 @@ class ObserverService:
         since: int | float | str | None = None,
         until: int | float | str | None = None,
         min_activity: int | float | str | None = None,
+        sender: str | None = None,
+        sender_id: str | None = None,
+        include_self: bool = True,
+        self_only: bool = False,
         limit: int = 50,
         detail: str = "full",
         max_text_chars: int | None = None,
@@ -735,6 +775,10 @@ class ObserverService:
             since_ts=since_ts,
             until_ts=until_ts,
             min_activity_ts=min_activity_ts,
+            sender=sender,
+            sender_id=sender_id,
+            include_self=include_self,
+            self_only=self_only,
             limit=limit,
         )
         shaped, skipped_noise = shape_messages_batch(
@@ -1102,6 +1146,7 @@ class ObserverService:
             "latest_timestamp": latest_ts,
             "latest_t": format_compact_time(latest_ts) if latest_ts > 0 else "",
             "latest_iso": format_local_iso(latest_ts) if latest_ts > 0 else "",
+            "attribution_check": health["attribution_check"],
             "warnings": health["warnings"],
         }
         if not ok:

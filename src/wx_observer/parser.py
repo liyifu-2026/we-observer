@@ -15,8 +15,9 @@ MAX_XML_CHARS = 1_048_576
 MAX_EXCERPT_CHARS = 240
 MAX_TEXT_CHARS = 16_000
 
-_GROUP_XML_PREFIX_RE = re.compile(r"^[A-Za-z0-9_.-]{2,128}:\r?\n(?=\s*<)")
-_GROUP_WXID_PREFIX_RE = re.compile(r"^(?:wxid_|gh_)[A-Za-z0-9_.-]{2,120}:\r?\n")
+_GROUP_XML_PREFIX_RE = re.compile(r"^([A-Za-z0-9_.-]{2,128}):\r?\n(?=\s*<)")
+_GROUP_WXID_PREFIX_RE = re.compile(r"^((?:wxid_|gh_)[A-Za-z0-9_.-]{2,120}):\r?\n")
+_GROUP_CANDIDATE_PREFIX_RE = re.compile(r"^([A-Za-z0-9_.-]{2,128}):\r?\n")
 _RAW_XML_RE = re.compile(
     r"^\s*<(?:msg|appmsg|sysmsg|emoji|img|voip|location|videomsg|voicemsg)\b",
     re.I,
@@ -35,6 +36,7 @@ class ParsedMessage:
     text: str
     quote: QuoteInfo | None
     metadata: dict[str, Any]
+    content_prefix_sender: str | None = None
 
 
 def _get_zstd():
@@ -127,23 +129,41 @@ def decode_payload(raw_value: str | bytes | None) -> str:
         return _extract_text_from_blob(raw_value)
 
 
-def strip_group_sender_prefix(text: str, sender_id: str | None = None) -> str:
-    """Strip WeChat's `<wxid>:\\n` prefix on group messages without touching normal colons."""
+def extract_group_sender_prefix(
+    text: str,
+    sender_id: str | None = None,
+    *,
+    known_usernames: Any = None,
+) -> tuple[str | None, str]:
+    """Extract and strip WeChat's `<wxid>:\\n` group prefix without touching normal colons."""
     cleaned = str(text or "").strip()
     if not cleaned:
-        return ""
+        return None, ""
     if sender_id:
         for sep in ("\n", "\r\n"):
             prefix = f"{sender_id}:{sep}"
             if cleaned.startswith(prefix):
-                return cleaned[len(prefix) :].strip()
+                return sender_id, cleaned[len(prefix) :].strip()
     for pat in (_GROUP_XML_PREFIX_RE, _GROUP_WXID_PREFIX_RE):
         match = pat.match(cleaned)
         if match:
             rest = cleaned[match.end() :].strip()
             if rest:
-                return rest
-    return cleaned
+                return match.group(1), rest
+    if known_usernames:
+        cand_match = _GROUP_CANDIDATE_PREFIX_RE.match(cleaned)
+        if cand_match:
+            cand = cand_match.group(1)
+            if cand in known_usernames:
+                rest = cleaned[cand_match.end() :].strip()
+                if rest:
+                    return cand, rest
+    return None, cleaned
+
+
+def strip_group_sender_prefix(text: str, sender_id: str | None = None) -> str:
+    """Strip WeChat's `<wxid>:\\n` prefix on group messages without touching normal colons."""
+    return extract_group_sender_prefix(text, sender_id=sender_id)[1]
 
 
 def _clean_single_line(text: str, limit: int = MAX_EXCERPT_CHARS) -> str:
@@ -171,7 +191,9 @@ def _parse_refermsg(refer: ElementTree.Element | None, depth: int) -> QuoteInfo 
     ref_type = (refer.findtext("type") or "").strip()
     svrid = (refer.findtext("svrid") or "").strip()[:80] or None
     display_name = _clean_single_line(refer.findtext("displayname") or "", 80) or None
-    from_user = (refer.findtext("chatusr") or refer.findtext("fromusr") or "").strip()[:128] or None
+    chatusr = (refer.findtext("chatusr") or "").strip()[:128]
+    fromusr = (refer.findtext("fromusr") or "").strip()[:128]
+    from_user = chatusr or (fromusr if fromusr and not fromusr.endswith("@chatroom") else "") or None
     raw_content = (refer.findtext("content") or "").strip()
     if not raw_content:
         content_el = refer.find("content")
@@ -557,6 +579,24 @@ def _parse_system_text(body: str) -> str:
     return _clean_single_line(body, MAX_TEXT_CHARS) or "[系统消息]"
 
 
+def extract_raw_refermsg_fields(xml_body: str) -> dict[str, str | None] | None:
+    """Extract raw `<refermsg>` attribution tags for provenance diagnostics."""
+    root = _safe_parse_xml(xml_body)
+    if root is None:
+        return None
+    appmsg = root if root.tag == "appmsg" else root.find("appmsg")
+    refer = appmsg.find("refermsg") if appmsg is not None else root.find("refermsg")
+    if refer is None:
+        return None
+    return {
+        "type": (refer.findtext("type") or "").strip() or None,
+        "svrid": (refer.findtext("svrid") or "").strip()[:80] or None,
+        "chatusr": (refer.findtext("chatusr") or "").strip()[:128] or None,
+        "fromusr": (refer.findtext("fromusr") or "").strip()[:128] or None,
+        "displayname": _clean_single_line(refer.findtext("displayname") or "", 80) or None,
+    }
+
+
 def parse_message_row(
     *,
     local_type: int,
@@ -564,6 +604,7 @@ def parse_message_row(
     compress_content: str | bytes | None = None,
     sender_id: str | None = None,
     is_group: bool = False,
+    known_usernames: Any = None,
 ) -> ParsedMessage:
     """Normalize a raw WeChat 4.x database message row into structured fields."""
     raw_type = int(local_type or 0)
@@ -599,20 +640,27 @@ def parse_message_row(
     primary = decode_payload(message_content)
     secondary = decode_payload(compress_content) if not primary and compress_content else ""
     body = primary or secondary
+    prefix_sender: str | None = None
     if is_group and body:
-        body = strip_group_sender_prefix(body, sender_id)
+        prefix_sender, body = extract_group_sender_prefix(
+            body, sender_id, known_usernames=known_usernames
+        )
 
     if base_type == 1:
         if not body and compress_content:
             body = decode_payload(compress_content)
             if is_group and body:
-                body = strip_group_sender_prefix(body, sender_id)
+                alt_prefix, body = extract_group_sender_prefix(
+                    body, sender_id, known_usernames=known_usernames
+                )
+                prefix_sender = prefix_sender or alt_prefix
         return ParsedMessage(
             msg_type="text",
             raw_type=raw_type,
             text=body[:MAX_TEXT_CHARS],
             quote=None,
             metadata={},
+            content_prefix_sender=prefix_sender,
         )
 
     if base_type == 3:
@@ -634,6 +682,7 @@ def parse_message_row(
             text="[图片]",
             quote=None,
             metadata=meta,
+            content_prefix_sender=prefix_sender,
         )
 
     if base_type == 34:
@@ -649,6 +698,7 @@ def parse_message_row(
             text="[语音]",
             quote=None,
             metadata=meta,
+            content_prefix_sender=prefix_sender,
         )
 
     if base_type == 43:
@@ -667,6 +717,7 @@ def parse_message_row(
             text="[视频]",
             quote=None,
             metadata=meta,
+            content_prefix_sender=prefix_sender,
         )
 
     if base_type == 48:
@@ -691,6 +742,7 @@ def parse_message_row(
             text=f"[位置: {label}]" if label else "[位置]",
             quote=None,
             metadata=meta,
+            content_prefix_sender=prefix_sender,
         )
 
     if base_type == 49:
@@ -698,11 +750,15 @@ def parse_message_row(
         if not xml_source.lstrip().startswith("<") and compress_content:
             alt = decode_payload(compress_content)
             if is_group and alt:
-                alt = strip_group_sender_prefix(alt, sender_id)
+                alt_prefix, alt = extract_group_sender_prefix(
+                    alt, sender_id, known_usernames=known_usernames
+                )
+                prefix_sender = prefix_sender or alt_prefix
             if alt.lstrip().startswith("<"):
                 xml_source = alt
         parsed_app = _parse_appmsg(xml_source, sender_id=sender_id, raw_type=raw_type)
         if parsed_app is not None:
+            parsed_app.content_prefix_sender = prefix_sender
             return parsed_app
         return ParsedMessage(
             msg_type="card",
@@ -710,6 +766,7 @@ def parse_message_row(
             text="[卡片/应用消息]",
             quote=None,
             metadata={},
+            content_prefix_sender=prefix_sender,
         )
 
     if base_type == 10000:
@@ -719,6 +776,7 @@ def parse_message_row(
             text=_parse_system_text(body),
             quote=None,
             metadata={},
+            content_prefix_sender=prefix_sender,
         )
 
     return ParsedMessage(
@@ -727,4 +785,5 @@ def parse_message_row(
         text=f"[消息 type={raw_type}]",
         quote=None,
         metadata={},
+        content_prefix_sender=prefix_sender,
     )

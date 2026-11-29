@@ -169,6 +169,8 @@ def build_digest(
     file_index = build_file_index(repo.account.data_dir) if "attachments" in sections else None
     per_chat_out: list[dict[str, Any]] = []
     global_senders: Counter[tuple[str, bool]] = Counter()
+    global_sender_labels: dict[tuple[str, bool], str] = {}
+    global_sender_ids: dict[tuple[str, bool], str] = {}
     links_out: list[dict[str, Any]] = []
     seen_links: set[tuple[str, str]] = set()
     attachments_out: list[dict[str, Any]] = []
@@ -200,6 +202,8 @@ def build_digest(
 
         active_chats += 1
         chat_senders: Counter[tuple[str, bool]] = Counter()
+        chat_sender_labels: dict[tuple[str, bool], str] = {}
+        chat_sender_ids: dict[tuple[str, bool], str] = {}
         chat_buckets: dict[str, int] = defaultdict(int)
         chat_type_counts: Counter[str] = Counter()
         signal_msgs: list[MessageEvent] = []
@@ -209,15 +213,20 @@ def build_digest(
             total_messages += 1
             chat_type_counts[ev.msg_type] += 1
             sender_label = ev.sender_name or ev.sender_id or ("我" if ev.is_self else "未知")
+            sender_wxid = ev.sender_id or ""
             if is_noise_message(ev):
                 chat_noise += 1
                 total_noise += 1
                 continue
 
             signal_msgs.append(ev)
-            sender_key = (sender_label, bool(ev.is_self))
+            sender_key = (sender_wxid or f"name:{sender_label}", bool(ev.is_self))
             chat_senders[sender_key] += 1
             global_senders[sender_key] += 1
+            chat_sender_labels.setdefault(sender_key, sender_label)
+            chat_sender_ids.setdefault(sender_key, sender_wxid)
+            global_sender_labels.setdefault(sender_key, sender_label)
+            global_sender_ids.setdefault(sender_key, sender_wxid)
 
             b_key = _bucket_label(ev.timestamp, buckets)
             if b_key:
@@ -240,6 +249,8 @@ def build_digest(
                                 "chat": chat.display_name,
                                 "chat_id": chat.chat_id,
                                 "sender": sender_label,
+                                "sender_id": sender_wxid,
+                                **({"self": True} if ev.is_self else {}),
                                 "t": format_compact_time(ev.timestamp, ev.iso_time),
                                 "ts_iso": format_local_iso(ev.timestamp, ev.iso_time),
                                 "seq": ev.sort_seq,
@@ -282,6 +293,8 @@ def build_digest(
                             "chat": chat.display_name,
                             "chat_id": chat.chat_id,
                             "sender": sender_label,
+                            "sender_id": sender_wxid,
+                            **({"self": True} if ev.is_self else {}),
                             "t": format_compact_time(ev.timestamp, ev.iso_time),
                             "ts_iso": format_local_iso(ev.timestamp, ev.iso_time),
                             "seq": ev.sort_seq,
@@ -308,6 +321,8 @@ def build_digest(
                             "chat": chat.display_name,
                             "chat_id": chat.chat_id,
                             "sender": sender_label,
+                            "sender_id": sender_wxid,
+                            **({"self": True} if ev.is_self else {}),
                             "t": format_compact_time(ev.timestamp, ev.iso_time),
                             "ts_iso": format_local_iso(ev.timestamp, ev.iso_time),
                             "text": mention_text,
@@ -330,8 +345,13 @@ def build_digest(
                 chat_entry["buckets"] = dict(sorted(chat_buckets.items()))
         if "top_senders" in sections:
             chat_entry["top_senders"] = [
-                {"sender": name, "count": cnt, "is_self": is_self_flag}
-                for (name, is_self_flag), cnt in chat_senders.most_common(5)
+                {
+                    "sender_id": chat_sender_ids.get(key, ""),
+                    "sender": chat_sender_labels.get(key, ""),
+                    "count": cnt,
+                    "is_self": key[1],
+                }
+                for key, cnt in chat_senders.most_common(5)
             ]
         if "highlights" in sections and signal_msgs:
             ranked = sorted(signal_msgs, key=_highlight_score, reverse=True)[:max_highlights_per_chat]
@@ -405,8 +425,13 @@ def build_digest(
     }
     if "top_senders" in sections:
         result["top_senders"] = [
-            {"sender": name, "count": cnt, "is_self": is_self_flag}
-            for (name, is_self_flag), cnt in global_senders.most_common(10)
+            {
+                "sender_id": global_sender_ids.get(key, ""),
+                "sender": global_sender_labels.get(key, ""),
+                "count": cnt,
+                "is_self": key[1],
+            }
+            for key, cnt in global_senders.most_common(10)
         ]
     if "links" in sections:
         result["links"] = links_out[:100]

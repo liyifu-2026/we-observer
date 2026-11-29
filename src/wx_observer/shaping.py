@@ -170,6 +170,7 @@ def shape_message(
         "t": format_compact_time(event.timestamp, event.iso_time),
         "ts_iso": ts_iso,
         "sender": sender,
+        "sender_id": event.sender_id,
         "type": event.msg_type,
         "text": rendered_text,
         "seq": event.sort_seq,
@@ -180,6 +181,11 @@ def shape_message(
         out["chat_id"] = event.chat_id
     if event.is_self:
         out["self"] = True
+    if event.sender_mismatch:
+        out["sender_mismatch"] = True
+        out["sender_source"] = event.sender_source
+    elif event.sender_source in ("content_prefix", "unknown"):
+        out["sender_source"] = event.sender_source
     if event.msg_type in LOW_SIGNAL_MSG_TYPES:
         out["noise"] = True
     if was_truncated:
@@ -191,6 +197,10 @@ def shape_message(
         q_who = event.quote.sender_name or event.quote.sender_id or ""
         excerpt = defuse_markdown_links(event.quote.excerpt)[:100]
         out["quote"] = f"{q_who}: {excerpt}" if q_who else excerpt
+        if event.quote.sender_id:
+            out["quote_sender_id"] = event.quote.sender_id
+        if event.quote.is_self:
+            out["quote_self"] = True
     if event.metadata:
         compact_meta = {
             k: event.metadata[k]

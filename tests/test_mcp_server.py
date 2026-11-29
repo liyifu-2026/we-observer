@@ -35,7 +35,7 @@ def _extract_json_result(call_result) -> dict:
     raise AssertionError(f"Empty tool result: {call_result}")
 
 
-def test_mcp_all_13_tools_over_memory_transport(tmp_path) -> None:
+def test_mcp_all_14_tools_over_memory_transport(tmp_path) -> None:
     env = SyntheticAccountEnv(tmp_path / "wx")
     file_dir = env.db_dir / env.account_id / "msg" / "file" / time.strftime("%Y-%m")
     file_dir.mkdir(parents=True, exist_ok=True)
@@ -70,6 +70,7 @@ def test_mcp_all_13_tools_over_memory_transport(tmp_path) -> None:
                 "ack_messages",
                 "wait_for_messages",
                 "get_status",
+                "explain_message",
             }
 
             acct_res = _extract_json_result(await client.call_tool("list_accounts", {}))
@@ -96,12 +97,29 @@ def test_mcp_all_13_tools_over_memory_transport(tmp_path) -> None:
             assert msgs_res["est_tokens"] > 0
             assert "t" in msgs_res["messages"][0]
             assert "seq" in msgs_res["messages"][0]
+            assert "sender_id" in msgs_res["messages"][0]
+
+            self_msgs = _extract_json_result(
+                await client.call_tool("get_messages", {"chat": "AliceRemark", "self_only": True})
+            )
+            assert self_msgs["count"] == 1
+            assert self_msgs["messages"][0]["self"] is True
+            assert self_msgs["messages"][0]["sender_id"] == env.own_wxid
 
             full_res = _extract_json_result(
                 await client.call_tool("get_messages", {"chat": "AliceRemark", "limit": 10, "detail": "full"})
             )
             assert full_res["detail"] == "full"
             assert "sort_seq" in full_res["messages"][0]
+
+            explained = _extract_json_result(
+                await client.call_tool(
+                    "explain_message",
+                    {"message_id": full_res["messages"][0]["event_id"]},
+                )
+            )
+            assert explained["ok"] is True
+            assert explained["attribution"]["resolved_sender_id"] == full_res["messages"][0]["sender_id"]
 
             search_res = _extract_json_result(
                 await client.call_tool("search_messages", {"keyword": "中文测试"})
@@ -241,7 +259,7 @@ def test_mcp_streamable_http_bearer_auth_and_tool_call(tmp_path) -> None:
                     async with ClientSession(read_s, write_s) as session:
                         await session.initialize()
                         tools = await session.list_tools()
-                        assert len(tools.tools) == 13
+                        assert len(tools.tools) == 14
                         sel = _extract_json_result(
                             await session.call_tool("select_account", {"account": env.account_id})
                         )

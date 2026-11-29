@@ -30,6 +30,7 @@ _SAFE_SCALAR_KEYS = (
     "until",
     "min_activity",
     "include_self",
+    "self_only",
     "skip_noise",
     "max_chats",
     "token_budget",
@@ -203,6 +204,10 @@ class AuditLogger:
             entry["name_query_sha256"] = sha256_prefix(str(query_val))
         if p.get("message_id"):
             entry["message_id_sha256"] = sha256_prefix(str(p["message_id"]))
+        if p.get("sender"):
+            entry["sender_sha256"] = sha256_prefix(str(p["sender"]))
+        if p.get("sender_id"):
+            entry["sender_id_sha256"] = sha256_prefix(str(p["sender_id"]))
 
         for key in _SAFE_SCALAR_KEYS:
             val = p.get(key)

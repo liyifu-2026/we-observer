@@ -73,7 +73,8 @@ def create_mcp_server(
             "Use list_accounts and select_account (or pass explicit account='...' per call without mutating global state). "
             "Use digest for quick cross-chat summaries, list_attachments / expand_chat_history to inspect files and forwarded records, "
             "and list_chats/get_messages/search_messages to inspect history "
-            "(default detail='compact' with 450-char head_tail cap, skip_noise=True, and est_tokens; pass detail='full' for raw fields). "
+            "(default detail='compact' includes sender_id, self, quote_sender_id/quote_self, 450-char head_tail cap, skip_noise=True, and est_tokens; pass detail='full' for raw fields). "
+            "For sender attribution filtering, prefer self_only=True or exact sender_id over display-name matching; use explain_message to verify Name2Id and content-prefix provenance before attributing quotes or claims. "
             "Use configure_watch + poll_new_messages/wait_for_messages (default peek=True returning ack_token) followed by ack_messages to advance cursors reliably. "
             "Parameter glossary: chat (single conversation), chats (conversation list), exclude_chats (conversations to skip), "
             "chat_type ('all'|'private'|'group'; scope is deprecated), name_query (fuzzy chat name match in list_chats; query is deprecated), "
@@ -159,8 +160,9 @@ def create_mcp_server(
         name="get_messages",
         description=(
             "Extract historical messages from a private or group chat (by chat_id, remark, nickname, or group name). "
-            "Supports pagination (before_seq/after_seq), relative/ISO/epoch time range (since/until e.g. '24h', '7d'), type, sender, and keyword filters. "
-            "Defaults to detail='compact' (450-char head_tail cap unless max_text_chars is set; 0 disables truncation), skip_noise=True, and est_tokens."
+            "Supports pagination (before_seq/after_seq), relative/ISO/epoch time range (since/until e.g. '24h', '7d'), "
+            "type, exact sender/sender_id, self_only, and keyword filters. "
+            "Defaults to detail='compact' (includes sender_id and quote_sender_id, 450-char head_tail cap unless max_text_chars is set; 0 disables truncation), skip_noise=True, and est_tokens."
         ),
         annotations=_READONLY_TOOL,
     )
@@ -173,8 +175,10 @@ def create_mcp_server(
         until: str | None = None,
         msg_types: list[str] | None = None,
         sender: str | None = None,
+        sender_id: str | None = None,
         keyword: str | None = None,
         include_self: bool = True,
+        self_only: bool = False,
         detail: Literal["compact", "full"] = "compact",
         max_text_chars: int | None = None,
         truncate: Literal["head", "tail", "head_tail", "none"] = "head_tail",
@@ -190,8 +194,11 @@ def create_mcp_server(
                 "after_seq": after_seq,
                 "since": since,
                 "until": until,
+                "sender": sender,
+                "sender_id": sender_id,
                 "keyword": keyword,
                 "include_self": include_self,
+                "self_only": self_only,
                 "detail": detail,
                 "truncate": truncate,
                 "skip_noise": skip_noise,
@@ -206,8 +213,10 @@ def create_mcp_server(
             until=until,
             msg_types=msg_types,
             sender=sender,
+            sender_id=sender_id,
             keyword=keyword,
             include_self=include_self,
+            self_only=self_only,
             detail=detail,
             max_text_chars=_resolve_max_chars(detail, max_text_chars),
             truncate=truncate,
@@ -253,7 +262,7 @@ def create_mcp_server(
         name="search_messages",
         description=(
             "Search historical messages by keyword across a specific chat, chats list (with exclude_chats), "
-            "chat_type, and min_activity window. Returns total_matched, scanned_chats, truncated, and est_tokens."
+            "chat_type, sender/sender_id/self_only, and min_activity window. Returns total_matched, scanned_chats, truncated, and est_tokens."
         ),
         annotations=_READONLY_TOOL,
     )
@@ -266,6 +275,10 @@ def create_mcp_server(
         since: str | None = None,
         until: str | None = None,
         min_activity: str | None = None,
+        sender: str | None = None,
+        sender_id: str | None = None,
+        include_self: bool = True,
+        self_only: bool = False,
         limit: int = 50,
         detail: Literal["compact", "full"] = "compact",
         max_text_chars: int | None = None,
@@ -283,6 +296,10 @@ def create_mcp_server(
                 "since": since,
                 "until": until,
                 "min_activity": min_activity,
+                "sender": sender,
+                "sender_id": sender_id,
+                "include_self": include_self,
+                "self_only": self_only,
                 "limit": limit,
                 "detail": detail,
                 "skip_noise": skip_noise,
@@ -297,10 +314,43 @@ def create_mcp_server(
             since=since,
             until=until,
             min_activity=min_activity,
+            sender=sender,
+            sender_id=sender_id,
+            include_self=include_self,
+            self_only=self_only,
             limit=limit,
             detail=detail,
             max_text_chars=_resolve_max_chars(detail, max_text_chars),
             skip_noise=skip_noise,
+            account=account,
+        )
+
+    @server.tool(
+        name="explain_message",
+        description=(
+            "Inspect sender attribution provenance for a single message (by chat + seq/message_id, or full event_id as message_id). "
+            "Returns raw real_sender_id, Name2Id mapping, group content-prefix check, confidence, contact record, and quote attribution."
+        ),
+        annotations=_READONLY_TOOL,
+    )
+    async def explain_message(
+        chat: str | None = None,
+        seq: int | None = None,
+        message_id: str | None = None,
+        account: str | None = None,
+    ) -> dict[str, Any]:
+        return await _call_tool(
+            "explain_message",
+            {
+                "chat": chat,
+                "seq": seq,
+                "message_id": message_id,
+                "account": account,
+            },
+            service.explain_message,
+            chat,
+            seq=seq,
+            message_id=message_id,
             account=account,
         )
 

@@ -551,6 +551,8 @@ def collect_attachments(
                             "chat": chat.display_name,
                             "chat_id": chat.chat_id,
                             "sender": ev.sender_name or ev.sender_id or ("我" if ev.is_self else ""),
+                            "sender_id": ev.sender_id,
+                            "is_self": ev.is_self,
                             "seq": ev.sort_seq,
                         }
                     )

@@ -58,6 +58,10 @@ _ERROR_RECOVERY: dict[str, tuple[bool, str]] = {
         False,
         "Provide either seq (sort_seq) or message_id.",
     ),
+    "invalid_sender_filter": (
+        False,
+        "Do not combine self_only=True with include_self=False; pass sender_id, sender, or self_only consistently.",
+    ),
     "message_not_found": (
         False,
         "Verify chat and seq/message_id via get_messages before retrying.",

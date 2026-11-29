@@ -76,6 +76,7 @@ def build_doctor_report(
     target_account_hash: str | None = None
     keyed_dbs = 0
     total_dbs = 0
+    attribution_check: dict[str, Any] | None = None
 
     try:
         repo, _mon, chosen = service._open_or_reuse(
@@ -88,6 +89,7 @@ def build_doctor_report(
         warnings = list(repo.warnings)
         total_dbs = repo.total_db_count
         keyed_dbs = repo.keyed_db_count
+        attribution_check = repo.sample_attribution_check()
     except WxObserverError as exc:
         repo_error = exc.to_error_dict()
 
@@ -138,6 +140,7 @@ def build_doctor_report(
         "verified_dbs": verified_dbs,
         "failed_required": failed_required,
         "failed_optional": failed_optional,
+        "attribution_check": attribution_check,
         "databases": databases,
         "warnings": warnings,
         "repo_error": repo_error,
